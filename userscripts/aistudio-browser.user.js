@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         AI Studio 本机临时页接单
-// @version      1.3.1
+// @version      1.3.2
 // @updateURL    none
 // @downloadURL  none
 // @description  将一个明确配对的临时聊天页连接到本机酒馆代理
@@ -193,6 +193,8 @@
             button.click();
             const started = Date.now();
             let sawStop = false;
+            let lastRender = '';
+            let lastChange = started;
             while (active && Date.now() - started < 890000) {
                 await sleep(350);
                 if (!temporary() || location.pathname !== pairing.path) throw new Error('执行页已切换');
@@ -202,11 +204,24 @@
                 }
                 sawStop ||= isStop(control);
                 const text = answer();
-                const done = canRun(control) && Boolean(text);
+                if (text !== lastRender) {
+                    lastRender = text;
+                    lastChange = Date.now();
+                }
+                const prefix = text.trimStart();
+                const structured = task.requiredCall || (task.callPrefix && prefix
+                    && (prefix.startsWith(task.callPrefix) || task.callPrefix.startsWith(prefix)));
+                let quietMs = 700;
+                if (structured && canRun(control)) {
+                    let json = task.requiredCall ? prefix : prefix.slice(task.callPrefix.length).trimStart();
+                    json = json.replace(/^```(?:json)?\s*\n([\s\S]*)\n```$/i, '$1');
+                    try { JSON.parse(json); } catch { quietMs = 5000; }
+                }
+                const done = canRun(control) && Boolean(text) && Date.now() - lastChange >= quietMs;
                 // Hold back the current word or a short unbroken suffix during Markdown rendering.
                 let boundary = Math.max(text.lastIndexOf('\n') + 1, text.lastIndexOf(' ') + 1, text.length - 32);
                 if (boundary > 0 && /[\uD800-\uDBFF]/.test(text[boundary - 1])) boundary--;
-                const stable = done ? text : text.slice(0, boundary);
+                const stable = done ? text : structured ? '' : text.slice(0, boundary);
                 if (!stable.startsWith(emitted)) throw new Error('网页改写了已发送的文本，本次回复中断');
                 const delta = stable.slice(emitted.length);
                 for (let offset = 0; offset < delta.length;) {
@@ -221,7 +236,8 @@
                     finished = true;
                     return;
                 }
-                if (canRun(control) && (sawStop || Date.now() - started > 30000)) {
+                if (!text && canRun(control) && Date.now() - lastChange > 3000
+                    && (sawStop || Date.now() - started > 30000)) {
                     throw new Error('网页未返回可读取的文本，请查看临时页');
                 }
                 if (Date.now() - sinceLastPulse >= 1500) await tick();

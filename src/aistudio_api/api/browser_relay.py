@@ -13,10 +13,12 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import Receive, Scope, Send
+
+from aistudio_api.api.browser_tools import browser_functions
 
 PORT = 8090
 LEASE = 90
@@ -39,6 +41,8 @@ class Pulse(BaseModel):
 class Job:
     model: str
     prompt: str
+    required_call: bool = False
+    call_prefix: str = ""
     id: str = field(default_factory=lambda: secrets.token_hex(16))
     page: UUID | None = None
     refreshed: bool = False
@@ -59,32 +63,6 @@ class Job:
 def text_prompt(body: dict[str, object]) -> str:
     if body.get("cachedContent") or body.get("cached_content"):
         raise HTTPException(400, "浏览器模式无法载入 API 缓存内容")
-    tools = body.get("tools") or []
-    if not isinstance(tools, list) or not all(
-        isinstance(t, dict)
-        and len(t) == 1
-        and isinstance(
-            t.get("function_declarations", t.get("functionDeclarations")), list
-        )
-        for t in tools
-    ):
-        raise HTTPException(
-            400,
-            "此请求包含网页接单未实现的工具。酒馆联网搜索可在连接设置中关闭，网页搜索由 AI Studio 控制。",
-        )
-    tool_config = body.get("toolConfig", body.get("tool_config")) or {}
-    if not isinstance(tool_config, dict):
-        raise HTTPException(400, "无效的工具配置")
-    calling = tool_config.get(
-        "functionCallingConfig", tool_config.get("function_calling_config", {})
-    )
-    if not isinstance(calling, dict) or calling.get("mode", "AUTO") not in (
-        "AUTO",
-        "NONE",
-    ):
-        raise HTTPException(
-            400, "此请求要求客户端函数调用。请将工具选择设为自动或关闭酒馆函数调用。"
-        )
     config = body.get("generationConfig") or {}
     if not isinstance(config, dict) or (
         config.get("candidateCount", 1) != 1
@@ -229,7 +207,14 @@ def create_browser_app(api_key: str, pair_key: str) -> FastAPI:
             return {"action": "refresh"}
         elif state == "ready" and j.model in available:
             j.page = p.page
-            return {"action": "run", "job": j.id, "prompt": j.prompt, "model": j.model}
+            return {
+                "action": "run",
+                "job": j.id,
+                "prompt": j.prompt,
+                "model": j.model,
+                "requiredCall": j.required_call,
+                "callPrefix": j.call_prefix,
+            }
         elif state != "loading":
             j.publish("error", "请检查专用临时页的登录状态、草稿和所选模型")
         return {"action": "wait"}
@@ -272,7 +257,18 @@ def create_browser_app(api_key: str, pair_key: str) -> FastAPI:
             raise HTTPException(409, "浏览器已有任务")
         if state in ("login", "occupied"):
             raise HTTPException(503, "请先检查专用页的登录状态或草稿")
-        j = Job(name, text_prompt(body))
+        functions = browser_functions(body)
+        prompt = text_prompt(body)
+        if functions:
+            prompt = functions.prompt(prompt)
+            if len(prompt) > 262144:
+                raise HTTPException(400, "对话和工具声明合计超过 262144 个字符")
+        j = Job(
+            name,
+            prompt,
+            required_call=bool(functions and functions.required),
+            call_prefix=functions.marker if functions else "",
+        )
         current = j
         started = time.monotonic()
 
@@ -329,8 +325,44 @@ def create_browser_app(api_key: str, pair_key: str) -> FastAPI:
         handing_off = False
         try:
             event = await next_event()
+            if functions and not functions.required:
+                # Decide between ordinary text and a call even if the marker spans chunks.
+                kind, prefix = event
+                while kind == "delta" and functions.marker.startswith(prefix.lstrip()):
+                    kind, more = await next_event()
+                    prefix = more if kind == "error" else prefix + more
+                event = (kind, prefix)
             if event[0] == "error":
                 raise HTTPException(502, event[1])
+            if functions and (
+                functions.required or event[1].lstrip().startswith(functions.marker)
+            ):
+                chunks = []
+                while event[0] == "delta":
+                    chunks.append(event[1])
+                    event = await next_event()
+                if event[0] != "done":
+                    raise HTTPException(502, event[1])
+                call_parts = functions.parts("".join(chunks) + event[1])
+                packet = {
+                    "candidates": [
+                        {
+                            "index": 0,
+                            "content": {"role": "model", "parts": call_parts},
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+                if method == "streamGenerateContent":
+                    return Response(
+                        "data: " + json.dumps(packet) + "\n\n",
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-store",
+                            "X-Accel-Buffering": "no",
+                        },
+                    )
+                return packet
             if method == "streamGenerateContent":
                 response = JobStream(
                     stream(event),

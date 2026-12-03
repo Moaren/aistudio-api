@@ -7,6 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 from aistudio_api.api.browser_relay import create_browser_app, text_prompt
+from aistudio_api.api.browser_tools import browser_functions
 
 MODEL = "gemini-test"
 BASE = "/v1beta/models/" + MODEL
@@ -185,11 +186,113 @@ def test_optional_sillytavern_functions_allow_text_reply(mode):
         "toolConfig": {"functionCallingConfig": {"mode": mode}},
     }
     assert text_prompt(body) == "hello"
-    body["toolConfig"]["functionCallingConfig"]["mode"] = "ANY"
-    with pytest.raises(HTTPException, match="客户端函数调用"):
-        text_prompt(body)
+    assert (browser_functions(body) is None) == (mode == "NONE")
     with pytest.raises(HTTPException, match="工具"):
-        text_prompt({**PROMPT, "tools": [{"google_search": {}}]})
+        browser_functions({**PROMPT, "tools": [{"google_search": {}}]})
+
+
+def tool_body(mode):
+    return {
+        **PROMPT,
+        "tools": [
+            {
+                "function_declarations": [
+                    {
+                        "name": "echo",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"word": {"type": "STRING"}},
+                            "required": ["word"],
+                        },
+                    },
+                    {"name": "other"},
+                ]
+            }
+        ],
+        "toolConfig": {
+            "functionCallingConfig": {"mode": mode, "allowedFunctionNames": ["echo"]}
+        },
+    }
+
+
+@pytest.mark.parametrize("mode", ["ANY", "AUTO", "VALIDATED"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_browser_returns_real_function_parts(relay, mode, stream):
+    client, _, pulse = relay
+    await pulse()
+    url = BASE + (":streamGenerateContent" if stream else ":generateContent")
+    task = asyncio.create_task(client.post(url, json=tool_body(mode), headers=API))
+    await asyncio.sleep(0)
+    command = await pulse()
+    assert '"name": "other"' not in command["prompt"]
+    if mode != "ANY":
+        marker = command["prompt"].split("exact prefix ")[1].split(" ")[0]
+        for fragment in (marker[:3], marker[3:]):
+            await pulse(
+                state="working", job=command["job"], event="delta", text=fragment
+            )
+    await pulse(
+        state="working", job=command["job"], event="delta", text='{"calls":[{"name":'
+    )
+    await pulse(
+        state="working",
+        job=command["job"],
+        event="done",
+        text='"echo","args":{"word":"ok"}}]}',
+    )
+    response = await task
+    assert response.status_code == 200
+    packet = (
+        json.loads(response.text.removeprefix("data: ")) if stream else response.json()
+    )
+    assert packet["candidates"][0]["content"]["parts"] == [
+        {"functionCall": {"name": "echo", "args": {"word": "ok"}}}
+    ]
+    assert packet["candidates"][0]["finishReason"] == "STOP"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "not a call",
+        '{"calls":[]}',
+        '{"calls":[{"name":"other","args":{}}]}',
+        '{"calls":[{"name":"echo","args":{"word":7}}]}',
+        '{"calls":[{"name":"echo","args":{}}]}',
+    ],
+)
+def test_malformed_or_disallowed_calls_fail(reply):
+    contract = browser_functions(tool_body("ANY"))
+    assert contract is not None
+    with pytest.raises(HTTPException) as failure:
+        contract.parts(reply)
+    assert failure.value.status_code == 502
+
+
+def test_function_results_are_passed_to_follow_up():
+    follow_up = {
+        **tool_body("AUTO"),
+        "contents": [
+            *PROMPT["contents"],
+            {
+                "role": "model",
+                "parts": [{"functionCall": {"name": "echo", "args": {"word": "ok"}}}],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "echo",
+                            "response": {"output": "returned-value"},
+                        }
+                    }
+                ],
+            },
+        ],
+    }
+    assert "[functionResponse]" in text_prompt(follow_up)
+    assert "returned-value" in text_prompt(follow_up)
 
 
 async def test_model_catalogue_and_legacy_replacement(relay):
