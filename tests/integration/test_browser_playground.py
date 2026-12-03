@@ -1,5 +1,6 @@
 """Exercise the shipped userscript and relay together in a disposable local Chrome."""
 
+import json
 import os
 import secrets
 import socket
@@ -14,7 +15,7 @@ from fastapi.responses import HTMLResponse
 
 from aistudio_api.api.browser_relay import create_browser_app
 
-FIXTURE = """
+FIXTURE = r"""
 <ms-model-selector><button class="model-selector-card"><span class="subtitle">gemini-test</span></button></ms-model-selector>
 <textarea aria-label="Enter a prompt"></textarea>
 <ms-run-button><button disabled>Run Ctrl</button></ms-run-button>
@@ -69,13 +70,23 @@ document.querySelector('.model-selector-card').onclick = () => {
 };
 field.oninput = () => {run.disabled = !field.value;};
 run.onclick = () => {
-    const prompt = field.value;
+    const forceCall = field.value.startsWith('You must request at least one');
+    const prompt = field.value.split('Conversation:\n').at(-1);
     field.value = '';
     run.innerText = 'Stop';
     const turn = document.createElement('ms-chat-turn');
     turn.innerHTML = '<div class="chat-turn-container model"><div class="turn-content"><ms-prompt-chunk class="text-chunk"><ms-text-chunk></ms-text-chunk></ms-prompt-chunk></div></div>';
     document.body.append(turn);
     const answer = turn.querySelector('ms-text-chunk');
+    if (forceCall) {
+        // The control can return to Run while the last model text is still painting.
+        answer.innerText = '{"calls":[{"name":"echo';
+        run.innerText = 'Run Ctrl'; run.disabled = true;
+        setTimeout(() => {
+            answer.innerText = '{"calls":[{"name":"echo_test","args":{"word":"hello"}}]}';
+        }, 1300);
+        return;
+    }
     answer.innerText = 'Local fixture response ';
     setTimeout(() => {
         answer.innerText = 'Local fixture response ' + prompt + ' on page ' + navigation + ' via ' + document.querySelector('.subtitle').textContent;
@@ -167,6 +178,54 @@ def test_userscript_uses_fresh_page_for_next_conversation(tmp_path):
                                 text
                                 == f"Local fixture response request-{i} on page {i} via {selected}"
                             )
+                        replay = {
+                            "contents": [
+                                {"parts": [{"text": "Use echo_test with hello."}]}
+                            ],
+                            "tools": [
+                                {
+                                    "function_declarations": [
+                                        {
+                                            "name": "echo_test",
+                                            "parameters": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "word": {
+                                                        "type": "string",
+                                                        "enum": ["hello"],
+                                                    }
+                                                },
+                                                "required": ["word"],
+                                                "additionalProperties": False,
+                                            },
+                                        }
+                                    ]
+                                }
+                            ],
+                            "toolConfig": {
+                                "functionCallingConfig": {
+                                    "mode": "ANY",
+                                    "allowedFunctionNames": ["echo_test"],
+                                }
+                            },
+                        }
+                        res = client.post(
+                            "/v1beta/models/gemini-test:streamGenerateContent",
+                            json=replay,
+                        )
+                        res.raise_for_status()
+                        candidate = json.loads(res.text.removeprefix("data: "))[
+                            "candidates"
+                        ][0]
+                        assert candidate["content"]["parts"] == [
+                            {
+                                "functionCall": {
+                                    "name": "echo_test",
+                                    "args": {"word": "hello"},
+                                }
+                            }
+                        ]
+                        assert candidate["finishReason"] == "STOP"
                 finally:
                     chrome.terminate()
         finally:
