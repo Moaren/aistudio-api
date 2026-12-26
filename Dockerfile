@@ -1,3 +1,12 @@
+# Stage 0: Build Web Admin SPA with Bun
+FROM oven/bun:1-slim AS web-builder
+
+WORKDIR /build/web
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY web/ ./
+RUN bun run build
+
 # Stage 1: Build native Go WAA signer daemon
 FROM golang:1.27-bookworm AS signer-builder
 
@@ -9,15 +18,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     file \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://ziglang.org/download/0.16.0/zig-$(uname -m)-linux-0.16.0.tar.xz | tar -xJ -C /opt \
+    && curl -fsSL https://ziglang.org/download/0.17.1/zig-$(uname -m)-linux-0.17.1.tar.xz | tar -xJ -C /opt \
     && mv /opt/zig-* /opt/zig \
     && ln -s /opt/zig/zig /usr/local/bin/zig
 
 COPY waa-signer/ waa-signer/
 WORKDIR /build/waa-signer
-RUN if [ ! -f "bin/waa-signer" ] || ! file bin/waa-signer | grep -q "ELF"; then \
-        chmod +x build.sh && ./build.sh; \
-    fi
+RUN chmod +x build.sh && ./build.sh
 
 # Stage 2: Runtime Python environment
 # Use Debian 12 (bookworm) explicitly so package names stay stable.
@@ -38,22 +45,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-# Copy requirements first for better caching
-COPY requirements.txt .
+# Copy package metadata and source for single-source dependency installation
+COPY pyproject.toml main.py ./
+COPY src/ src/
+COPY --from=web-builder /build/src/aistudio_api/static/ /app/src/aistudio_api/static/
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Install Python runtime dependencies from pyproject.toml (single source of truth)
+RUN pip install --no-cache-dir .
 
-# Copy application code and default configuration template
 # Copy precompiled native WAA signer service from builder stage
 COPY --from=signer-builder /build/waa-signer/bin/waa-signer /app/waa-signer/bin/waa-signer
 RUN chmod +x /app/waa-signer/bin/waa-signer
 
-# Copy application code and default configuration template
-COPY src/ src/
-COPY main.py .
-COPY config.yaml /app/defaults/config.yaml
-COPY config.yaml /app/config.yaml
+COPY defaults/config.yaml /app/defaults/config.yaml
+COPY defaults/config.yaml /app/config.yaml
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 # Create necessary directories
 RUN mkdir -p /app/data /tmp
@@ -66,7 +71,7 @@ EXPOSE 8080
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/v1beta/models || exit 1
+    CMD curl -f http://localhost:8080/health || exit 1
 
 # Container entrypoint and default command
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

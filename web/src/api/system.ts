@@ -10,9 +10,8 @@ import type {
   UpdateLoggingConfigRequest,
   UpdateLoggingConfigResponse,
   HealthCheckResponse,
-  SignerServerItem,
-  SignerServersResponse,
-  TestSignerServerResponse,
+  CallRecordsResponse,
+  CallRecordsQuery,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -95,34 +94,23 @@ export const systemApi = {
     })
   },
 
-  getSignerServers(): Promise<SignerServersResponse> {
-    return request<SignerServersResponse>('/config/signer-servers')
-  },
-
-  switchSignerServer(serverId: string): Promise<{ ok: boolean; active_server: SignerServerItem }> {
-    return request('/config/signer-servers/switch', {
-      method: 'POST',
-      body: JSON.stringify({ server_id: serverId }),
+  getCallRecords(params: CallRecordsQuery = {}, options: { signal?: AbortSignal } = {}): Promise<CallRecordsResponse> {
+    const query = new URLSearchParams()
+    if (params.limit !== undefined) query.set('limit', String(params.limit))
+    if (params.offset !== undefined) query.set('offset', String(params.offset))
+    if (params.status && params.status !== 'all') query.set('status', params.status)
+    if (params.model) query.set('model', params.model)
+    if (params.account_id) query.set('account_id', params.account_id)
+    if (params.search) query.set('search', params.search)
+    const qs = query.toString()
+    return request<CallRecordsResponse>(`/api/call-records${qs ? `?${qs}` : ''}`, {
+      signal: options.signal,
     })
   },
 
-  upsertSignerServer(server: Partial<SignerServerItem>): Promise<{ ok: boolean; server: SignerServerItem }> {
-    return request('/config/signer-servers', {
-      method: 'PUT',
-      body: JSON.stringify(server),
-    })
-  },
-
-  deleteSignerServer(serverId: string): Promise<{ ok: boolean }> {
-    return request(`/config/signer-servers/${encodeURIComponent(serverId)}`, {
+  clearCallRecords(): Promise<{ ok: boolean; cleared: number }> {
+    return request<{ ok: boolean; cleared: number }>('/api/call-records', {
       method: 'DELETE',
-    })
-  },
-
-  testSignerServer(url: string): Promise<TestSignerServerResponse> {
-    return request('/config/signer-servers/test', {
-      method: 'POST',
-      body: JSON.stringify({ url }),
     })
   },
 }

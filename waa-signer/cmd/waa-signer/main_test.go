@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
@@ -59,10 +60,29 @@ func (worker *fakePoolWorker) ProtocolHeaders(context.Context, string) (http.Hea
 	return http.Header{"X-Offline-Protocol": {"fixture"}}, nil
 }
 
-func (worker *fakePoolWorker) SendProtected(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
-	return &aistudio.RPCResponse{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("offline-stream"))}, nil
+func (worker *fakePoolWorker) Prepare(_ context.Context, req aistudio.ProtectedRequest) (aistudio.PreparedProtectedRequest, error) {
+	body := req.Body
+	proof := req.Proof
+	if proof == "" && req.ProofField > 0 {
+		proof = "offline-proof"
+		body = []byte(strings.Replace(string(req.Body), "null", `"offline-proof"`, 1))
+	}
+	return aistudio.PreparedProtectedRequest{
+		Body:       body,
+		Headers:    http.Header{"X-Offline-Protocol": {"fixture"}},
+		Proof:      proof,
+		PagePrompt: req.PagePrompt,
+	}, nil
 }
 
+func (worker *fakePoolWorker) SendProtected(context.Context, aistudio.ProtectedRequest) (*aistudio.RPCResponse, error) {
+	return &aistudio.RPCResponse{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": {"application/json+protobuf"}, "Set-Cookie": {"SIDCC=next-cc; Path=/; Domain=.google.com"}},
+		Body:       io.NopCloser(strings.NewReader("offline-stream")),
+		Proof:      "offline-proof",
+	}, nil
+}
 func (worker *fakePoolWorker) setStorage(state aistudio.StorageState) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
@@ -283,6 +303,31 @@ func TestWorkerPoolForceRecreateKeepsCurrentRotation(t *testing.T) {
 	again := acquireOffline(t, pool, offlineCookies)
 	if again.poolState != "hot" || factory.calls() != 2 {
 		t.Fatal("forced rebuild forgot the caller input fingerprint")
+	}
+}
+
+func TestWorkerPoolForceRecreateReplacesExpiredCookiesFromInput(t *testing.T) {
+	pool, factory := newOfflinePool()
+	first := acquireOffline(t, pool, offlineCookies)
+	worker := first.worker.(*fakePoolWorker)
+	first.Release()
+
+	expiredState := offlineState(t, offlineCookies)
+	for i := range expiredState.Cookies {
+		if expiredState.Cookies[i].Name == "__Secure-1PSIDTS" {
+			expiredState.Cookies[i].Value = "fixture-expired-ts"
+			expiredState.Cookies[i].Expires = float64(time.Now().Add(-time.Hour).Unix())
+		}
+	}
+	worker.setStorage(expiredState)
+
+	freshCookies := strings.Replace(offlineCookies, "fixture-old-ts", "fixture-fresh-ts", 1)
+	lease := acquireOffline(t, pool, freshCookies)
+	if err := lease.Recreate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := cookieFixtureValue(t, factory.input(1), "__Secure-1PSIDTS"); got != "fixture-fresh-ts" {
+		t.Fatalf("expected fresh input cookie after expired worker cookie eviction, got %q", got)
 	}
 }
 
@@ -532,5 +577,187 @@ func TestWorkerPoolExternalSIDCCRotationRemainsHot(t *testing.T) {
 	}
 	if factory.calls() != 1 || worker.closeCount() != 0 {
 		t.Fatal("SIDCC rotation recreated or closed the hot worker")
+	}
+}
+
+func TestServeIPCHealthMintLargePayloadAndEOFShutdown(t *testing.T) {
+	pool, factory := newOfflinePool()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveIPC(context.Background(), inR, outW, pool)
+		_ = outW.Close()
+	}()
+
+	scanner := bufio.NewReader(outR)
+	readResp := func() ipcResponse {
+		t.Helper()
+		line, err := scanner.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read IPC line: %v", err)
+		}
+		var resp ipcResponse
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("decode IPC response: %v", err)
+		}
+		return resp
+	}
+
+	ready := readResp()
+	if !ready.OK || ready.Event != "ready" || ready.Engine != "spidermonkey-159" {
+		t.Fatalf("unexpected ready banner: %+v", ready)
+	}
+
+	writeReq := func(req any) {
+		t.Helper()
+		b, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inW.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Large prompt >128KB verifies no 64KB scanner truncation
+	largePrompt := strings.Repeat("A", 140*1024)
+	writeReq(map[string]any{
+		"id":     1,
+		"method": "proof.mint",
+		"params": map[string]any{
+			"cookies":  offlineCookies,
+			"authUser": 0,
+			"g1Tier":   "TIER1",
+			"model":    "models/gemini-3.7-flash",
+			"prompt":   largePrompt,
+		},
+	})
+	mintResp := readResp()
+	if mintResp.ID != 1 || !mintResp.OK || mintResp.Proof != "offline-proof" || mintResp.PoolState != "cold" {
+		t.Fatalf("unexpected mint response: %+v", mintResp)
+	}
+	if mintResp.Headers["X-AIStudio-G1-Tier"] != "TIER1" {
+		t.Fatalf("missing tier header: %+v", mintResp.Headers)
+	}
+
+	// Test unary rpc.send
+	writeReq(map[string]any{
+		"id":     10,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-3.7-flash",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-3.7-flash",[],null,null]`,
+			"proofField": 4,
+			"prompt":     "hello",
+			"stream":     false,
+		},
+	})
+	unaryResp := readResp()
+	if unaryResp.ID != 10 || !unaryResp.OK || unaryResp.Status != 200 || unaryResp.Proof != "offline-proof" {
+		t.Fatalf("unexpected unary rpc.send response: %+v", unaryResp)
+	}
+	decodedUnary, err := base64.StdEncoding.DecodeString(unaryResp.Body)
+	if err != nil || string(decodedUnary) != "offline-stream" {
+		t.Fatalf("unexpected unary body %q (err=%v)", string(decodedUnary), err)
+	}
+
+	// Test streaming rpc.send
+	writeReq(map[string]any{
+		"id":     11,
+		"method": "rpc.send",
+		"params": map[string]any{
+			"cookies":    offlineCookies,
+			"authUser":   0,
+			"g1Tier":     "TIER1",
+			"model":      "models/gemini-3.7-flash",
+			"url":        generateContentURL,
+			"body":       `["models/gemini-3.7-flash",[],null,null]`,
+			"proofField": 4,
+			"prompt":     "hello",
+			"stream":     true,
+		},
+	})
+	headResp := readResp()
+	if headResp.ID != 11 || headResp.Event != "response" || !headResp.OK || headResp.Status != 200 {
+		t.Fatalf("unexpected stream response event: %+v", headResp)
+	}
+	chunkResp := readResp()
+	if chunkResp.ID != 11 || chunkResp.Event != "chunk" || !chunkResp.OK {
+		t.Fatalf("unexpected stream chunk event: %+v", chunkResp)
+	}
+	var chunkText string
+	if chunkResp.Encoding == "utf8" {
+		chunkText = chunkResp.Data
+	} else {
+		decodedChunk, err := base64.StdEncoding.DecodeString(chunkResp.Data)
+		if err != nil {
+			t.Fatalf("unexpected stream chunk decode err=%v", err)
+		}
+		chunkText = string(decodedChunk)
+	}
+	if chunkText != "offline-stream" {
+		t.Fatalf("unexpected stream chunk %q", chunkText)
+	}
+	doneResp := readResp()
+	if doneResp.ID != 11 || doneResp.Event != "done" || !doneResp.OK {
+		t.Fatalf("unexpected stream done event: %+v", doneResp)
+	}
+
+	writeReq(map[string]any{"id": 2, "method": "health"})
+	healthResp := readResp()
+	if healthResp.ID != 2 || !healthResp.OK || healthResp.Workers != 1 {
+		t.Fatalf("unexpected health response: %+v", healthResp)
+	}
+
+	// Closing stdin simulates parent crash/exit -> must close workers and exit cleanly
+	_ = inW.Close()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serveIPC returned error on EOF: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveIPC did not exit after stdin EOF")
+	}
+	if factory.calls() != 1 || pool.ActiveCount() != 0 {
+		t.Fatalf("expected clean worker shutdown after EOF, active=%d", pool.ActiveCount())
+	}
+}
+
+func TestWorkerPoolEvictsExpiredIdleEntries(t *testing.T) {
+	pool, factory := newOfflinePool()
+
+	// Acquire first worker
+	lease1, err := pool.AcquireWorker(context.Background(), offlineCookies, 0, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 0 failed: %v", err)
+	}
+	key1 := lease1.key
+	// Backdate entry1 beyond maxWorkerAge
+	lease1.entry.createdAt = time.Now().Add(-maxWorkerAge - time.Minute)
+	lease1.entry.lastUsed = lease1.entry.createdAt
+	lease1.Release()
+
+	// Acquiring a different worker triggers evictExpiredEntries(key2)
+	lease2, err := pool.AcquireWorker(context.Background(), offlineCookies, 1, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 1 failed: %v", err)
+	}
+	lease2.Release()
+
+	pool.mu.RLock()
+	_, stillPresent := pool.entries[key1]
+	pool.mu.RUnlock()
+	if stillPresent {
+		t.Fatalf("expected expired worker entry %s to be evicted from pool.entries", key1)
+	}
+	if factory.calls() != 2 || pool.ActiveCount() != 1 {
+		t.Fatalf("expected 1 active worker after eviction, got calls=%d active=%d", factory.calls(), pool.ActiveCount())
 	}
 }

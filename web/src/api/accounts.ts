@@ -8,7 +8,6 @@ import type {
   ImportBundleRequest,
   ImportBundleResponse,
   AccountPreset,
-  CreatePresetRequest,
   SnapshotPresetRequest,
   ApplyPresetResponse,
 } from '@/types'
@@ -23,29 +22,39 @@ export const accountsApi = {
   },
 
   activate(id: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/activate`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/activate`, {
       method: 'POST',
     })
   },
   detectEmail(id: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/detect-email`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/detect-email`, {
       method: 'POST',
     })
   },
   detectTier(id: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/detect-tier`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/detect-tier`, {
       method: 'POST',
     })
   },
-
+  refreshAllTiers(): Promise<{ ok: boolean; checked: number; updated: number; upgraded: number; accounts: Account[] }> {
+    return request('/api/accounts/refresh-tiers', {
+      method: 'POST',
+    })
+  },
+  updateTier(id: string, tier: string): Promise<Account> {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/tier`, {
+      method: 'PUT',
+      body: JSON.stringify({ tier }),
+    })
+  },
   delete(id: string): Promise<{ ok: boolean }> {
-    return request<{ ok: boolean }>(`/api/accounts/${id}`, {
+    return request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     })
   },
 
   update(id: string, name: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify({ name }),
     })
@@ -77,21 +86,34 @@ export const accountsApi = {
   },
 
   toggle(id: string, enabled?: boolean): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/toggle`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/toggle`, {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     })
   },
 
+  rotateCookies(id: string): Promise<{
+    ok: boolean
+    account_id: string
+    status: number
+    updated: string[]
+    skipped?: string | null
+    error?: string | null
+  }> {
+    return request(`/api/accounts/${encodeURIComponent(id)}/rotate-cookies`, {
+      method: 'POST',
+    })
+  },
+
   updateGroup(id: string, group: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/group`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/group`, {
       method: 'PUT',
       body: JSON.stringify({ group }),
     })
   },
 
   updateNotes(id: string, notes: string): Promise<Account> {
-    return request<Account>(`/api/accounts/${id}/notes`, {
+    return request<Account>(`/api/accounts/${encodeURIComponent(id)}/notes`, {
       method: 'PUT',
       body: JSON.stringify({ notes }),
     })
@@ -101,22 +123,8 @@ export const accountsApi = {
     return request<string[]>('/api/accounts/groups/list')
   },
 
-  batchToggleGroup(group: string, enabled: boolean): Promise<{ ok: boolean; count: number; group: string; enabled: boolean }> {
-    return request(`/api/accounts/groups/${encodeURIComponent(group)}/toggle`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    })
-  },
-
   listPresets(): Promise<AccountPreset[]> {
     return request<AccountPreset[]>('/api/accounts/presets/list')
-  },
-
-  createPreset(req: CreatePresetRequest): Promise<AccountPreset> {
-    return request<AccountPreset>('/api/accounts/presets', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    })
   },
 
   createSnapshotPreset(req: SnapshotPresetRequest): Promise<AccountPreset> {

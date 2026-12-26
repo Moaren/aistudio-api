@@ -13,7 +13,7 @@ from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_rotator import AccountRotator
 from aistudio_api.application.account_service import AccountService
 from aistudio_api.infrastructure.account.account_store import AccountStore
-from aistudio_api.infrastructure.account.cookie_parser import (
+from aistudio_api.infrastructure.account.credential_cache import (
     load_cookies_from_auth_file,
 )
 from aistudio_api.infrastructure.gateway.session import GatewaySession

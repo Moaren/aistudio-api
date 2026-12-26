@@ -18,6 +18,8 @@
   <a href="./README.md">中文文档</a>
 </p>
 
+---
+
 ### Serve SillyTavern from a Chrome temporary chat
 
 The paired idle tab reads text model IDs from the All, Gemini and Gemma categories. It excludes models marked Paid and specialized non-chat entries. Reconnect SillyTavern to refresh the list. The script selects and verifies the requested model before submitting the prompt. For optional, required or named client functions, the relay includes the permitted declarations in the webpage prompt and validates the returned names and arguments. SillyTavern receives Gemini `functionCall` parts and executes them. Each tool response is delivered once, after validation, including in SSE mode.
@@ -55,15 +57,15 @@ The relay hosts one tab and one request at a time, with streaming and cancellati
 
 | Feature | Description |
 |---|---|
-| **Gemini API Compatibility** | Supports `/v1beta/...` endpoints including Thinking, multimodal inputs, function calling, image generation, TTS audio synthesis, and video generation |
+| **Gemini API Compatibility** | Supports both `/v1beta/...` and `/v1/...` endpoints including Thinking, multimodal inputs, function calling, `countTokens`, `decisions`, `interactions`, `cachedContents`, `:predict` / `:predictLongRunning` + `/operations`, Gemini Live WebSocket (`BidiGenerateContent`), image generation, TTS audio synthesis, and video generation |
 | **Dynamic Model Discovery** | Automatically synchronizes and discovers available models from upstream Google AI Studio |
 | **Multi-Account Rotation** | Manages multiple accounts with automatic failover, per-model 429 cooldown isolation, Pacific midnight reset, paid-tier preemption, and 7-minute periodic Cookie rotation (`RotateCookies`) |
 | **Runtime State Persistence** | Model usage statistics (`stats.json`) and account 429 cooldown & quota status (`rotator_state.json`) are automatically persisted to disk across restarts |
 | **Downstream Parameter Fault Tolerance** | `drop_unsupported_params` automatically drops unsupported safety categories (e.g. `HARM_CATEGORY_CIVIC_INTEGRITY`) and tools to prevent 400 errors |
 | **Multi-Account Probing** | Extracts and verifies sub-accounts (`u/0`, `u/1`...) automatically when importing a multi-session Cookie |
 | **Built-in Tools** | Supports official tools such as Google Search, Google Maps, URL Context, and Code Execution sandbox |
-| **Dual-Track Signing & Feature Alignment** | Browserless architecture supporting standalone Go signer (SpiderMonkey 152) or remote NodeVM signers with matched User-Agent/header binding and 5-stage 403 recovery |
-| **Web Management Console** | Built-in web dashboard for account management (groups, presets, text/JSON bundle imports), live request metrics, WAA signer switching, logging/dump controls, and `config.yaml` hot reloading |
+| **Local WAA IPC Signing** | Browserless architecture powered by local Go `waa-signer` (SpiderMonkey 159) over multiplexed stdio NDJSON IPC with `rpc.send` protected uTLS forwarding, aligned with Firefox 159 User-Agent/TLS fingerprint and 5-stage 403 recovery |
+| **Web Management Console** | Built-in web dashboard for metrics, account management (groups, presets, text/JSON bundle imports), call logs (`/logs`), logging/dump controls, and `config.yaml` hot reloading |
 > [!NOTE]
 > **Memory Footprint**: Operating completely browserless, resident memory is only ~35 - 50 MB with sub-second cold start, running smoothly even on lightweight mobile Termux environments or entry-level servers.
 ## Architecture & Documentation
@@ -81,8 +83,7 @@ The relay hosts one tab and one request at a time, with streaming and cancellati
 └───────────────────────────┼────────────────────────────┘
                             │ Proof Mint & HTTP/2 Stream
 ┌───────────────────────────▼────────────────────────────┐
-│       Browserless WAA Engine (waa-signer / Remote NodeVM)     │
-│       Async Connection Pooling (HTTPStreamTransport)   │
+│       Browserless WAA Engine (waa-signer via stdio IPC)│
 └───────────────────────────┬────────────────────────────┘
                             │ HTTPS / RPC
 ┌───────────────────────────▼────────────────────────────┐
@@ -102,118 +103,60 @@ Technical reference documentation:
 
 ## Quick Start
 
-> [!NOTE]
-> **Out-of-the-Box Operation**: The service comes pre-configured with a remote WAA proof signing node. Once dependencies are installed, **start the server directly without compilation**! For offline operation or ultra-fast 10-30 ms local performance, compile the native engine at any time (see the optional advanced guides below).
+Except for Docker, all native platforms use a unified one-command installer and launcher that automatically configures Python 3.11+, `uv`, Go, Zig, SpiderMonkey static libraries, and builds `waa-signer`.
+
 ### Android (Termux)
 
 > [!TIP]
 > **Download Notice**: Always install Termux from [F-Droid](https://f-droid.org/packages/com.termux/) or [GitHub Releases](https://github.com/termux/termux-app/releases). **Do NOT install from the Google Play Store** (the Play Store build is obsolete and will produce repository update errors).
 
-Open Termux and run the following commands step by step:
+Open Termux and run:
 
 ```bash
-# Step 1: Update Termux environment and install git
 pkg update -y && pkg install -y git
-
-# Step 2: Clone repository and enter directory
 git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
-
-# Step 3: Initialize Python environment & sync dependencies
-bash scripts/setup-env.sh
-uv sync
-
-# Step 4: Start server (out-of-the-box)
-uv run python main.py server --port 8080
+bash install.sh
+bash start.sh
 ```
-
-<details>
-<summary><b>[Optional Advanced] Build local native signer service (waa-signer)</b></summary>
-
-To operate completely offline with 10-30 ms local proof minting:
-```bash
-pkg install -y golang zig
-bash waa-signer/build.sh
-```
-Restart the service upon build completion; it will automatically detect and switch to the local native engine.
-</details>
 
 Once started:
 1. Open your phone's browser and go to **`http://localhost:8080`** to access the Web Console;
 2. Follow the [Cookie Import Guide](#obtaining--importing-account-credentials-cookies) below to import your credentials;
-3. **Background Persistence Tip**: Pull down Android's notification bar, tap `Acquire Wakelock` on Termux's notification, and disable battery optimization for Termux in phone system settings to prevent sleep kills.
+3. **Background Persistence Tip**: Pull down Android's notification bar, tap `Acquire Wakelock` on Termux's notification, and disable battery optimization for Termux in phone system settings.
+
 ---
 
 ### Windows
 
-Recommended: [Git](https://git-scm.com/) installed. Python environments are automatically managed by `uv`.
+Recommended: [Git](https://git-scm.com/) installed (or download and extract the repository ZIP).
 
-Open PowerShell or Windows Terminal:
+Double-click **`install.bat`** (or run `.\install.bat`) to set up dependencies and compile `waa-signer.exe` automatically, then double-click **`start.bat`** (or run `.\start.bat`) to launch:
 
 ```bat
-# Step 1: Install uv package manager
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-
-# Step 2: Clone repository and enter directory
 git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
-
-# Step 3: Sync dependencies (uv downloads required Python automatically)
-uv sync
-
-# Step 4: Start server (out-of-the-box)
-uv run python main.py server --port 8080
+.\install.bat
+.\start.bat
 ```
-
-<details>
-<summary><b>[Optional Advanced] Build local native signer service (waa-signer.exe)</b></summary>
-
-To enable the local native proof engine:
-```powershell
-# Recommended compiler install (the script also guides automatic install):
-winget install GoLang.Go zig.zig
-
-# Run build script
-.\waa-signer\build.bat
-```
-Restart the service upon completion.
-</details>
 
 Open **`http://localhost:8080`** in your browser to access the Web Console.
-
-For day-to-day use, double-click **`start-server.cmd`** in the project root (same as step 4; the window stays open on error so you can read it).
 
 ---
 
 ### Linux / macOS
 
-Open a terminal and run:
-
 ```bash
-# Step 1: Install uv package manager
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Step 2: Clone repository and enter directory
 git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
-
-# Step 3: Sync dependencies
-uv sync
-
-# Step 4: Start server (out-of-the-box)
-uv run python3 main.py server --port 8080
+bash install.sh
+bash start.sh
 ```
 
-<details>
-<summary><b>[Optional Advanced] Build local native signer service</b></summary>
-
-Prerequisite: Go 1.22+ and zig (or clang / gcc):
-```bash
-bash waa-signer/build.sh
-```
-</details>
+> Useful flags: `bash install.sh --start` (launch right after build), `bash install.sh --proxy http://127.0.0.1:7890`, `bash install.sh --rebuild`.
 
 Open **`http://localhost:8080`** in your browser to access the Web Console.
+
 ---
 
 ### Docker Deployment
@@ -257,10 +200,12 @@ This service does not store your Google account password. It uses standard web s
 4. Paste your clipboard data into the input box and click **Confirm Import**;
 5. The service will automatically test connectivity and probe any multi-login sub-accounts (`u/0`, `u/1`...) to register them for load balancing.
 
+---
+
 ### Recommended: Browser Extension for Automatic Cookie Refresh (no manual re-import)
 
 > [!IMPORTANT]
-> **The cookie line (port 8080) needs two things to stay healthy long-term**: the proxy started by `start-server.cmd` (or `uv run python main.py server`), plus the `cookie-sync` extension installed in a Chrome that stays logged in to Google. Importing a cookie once without the extension will get the account flagged "session expired" within hours.
+> **The cookie line (port 8080) needs two things to stay healthy long-term**: the proxy started by `start.bat`, plus the `cookie-sync` extension installed in a Chrome that stays logged in to Google. Importing a cookie once without the extension will get the account flagged "session expired" within hours.
 >
 > Why: Google rotates short-lived credentials such as `__Secure-1PSIDTS` / `SIDCC`. After you export, your browser keeps rotating its copy while the proxy rotates its own via RotateCookies, so one login session ends up with two divergent rotation chains and Google eventually invalidates the proxy's. The extension makes the proxy mirror the browser's credentials in real time, leaving a single chain.
 >
@@ -287,7 +232,7 @@ While the browser keeps feeding cookies the proxy stops calling RotateCookies it
 | **Provider / Model Type** | **Google Gemini** | Do NOT select OpenAI or custom OpenAI formats |
 | **API Base URL** | `http://localhost:8080` | If the client mandates a version prefix, enter `http://localhost:8080/v1beta` |
 | **API Key** | Any string (e.g. `aistudio-api`) | If `api_keys` is not set in `config.yaml`, any non-empty string works; otherwise enter your configured key |
-| **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-4-argon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
+| **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-helium`<br/>`gemini-4-hydrogen`<br/>`gemini-4-neon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
 
 ## Configuration & Environment Variables
 
@@ -303,14 +248,16 @@ Open `http://localhost:8080` in your browser to access the Web Console.
 | `AISTUDIO_ACCOUNTS_DIR` | string | `data/accounts` | Directory for storing account credentials |
 | `AISTUDIO_STATS_FILE` | string | `data/stats.json` | Persistent storage file for model usage metrics |
 | `AISTUDIO_ROTATOR_STATE_FILE` | string | `data/rotator_state.json` | Persistent storage file for account 429 cooldowns and dispatch states |
+| `AISTUDIO_CALL_HISTORY_FILE` | string | `data/call_history.jsonl` | Persistent storage file for API call records (`/api/call-records`) |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Path to model rules and default tools configuration YAML |
 | `AISTUDIO_PERSIST_STATS` | bool | `true` | Persist request and token usage metrics across service restarts |
 | `AISTUDIO_PERSIST_ROTATOR` | bool | `true` | Persist account 429 rate limit dates & cooldowns across restarts |
-| `AISTUDIO_PROOF_SERVER_URL` | string | `https://waa.spinsnow.fun` | Fallback proof server URL. The active signer is selected in `config.yaml` via `waa.active_server`. Set `waa.allow_remote_fallback: false` to stop startup when the local signer is unavailable. |
 | `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-3.7-flash` | Default text model |
 | `AISTUDIO_TIMEZONE` | string | Auto | Wire protocol timezone (`America/Los_Angeles` by default) |
-| `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump API request/response exchanges to console logs (enabled via `DEBUG=1`) |
-| `AISTUDIO_DUMP_FILE` | bool | `false` | Dump request/response exchanges to individual disk files |
+| `AISTUDIO_LOCALE` | string | `en-US` | Browser profile locale (also reads `WAA_LOCALE`) |
+| `AISTUDIO_DISABLE_IPC_TRANSPORT` | bool | `false` | Disable `waa-signer` `rpc.send` transport and force pooled Python `httpx` HTTP/2 |
+| `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump API request/response exchanges to console logs (also reads `DEBUG=1` / `AISTUDIO_DEBUG=1`) |
+| `AISTUDIO_DUMP_FILE` | bool | `false` | Dump request/response exchanges to individual disk files (also reads `AISTUDIO_DUMP_TO_FILE`) |
 | `AISTUDIO_DUMP_DIR` | string | `dumps/` | Target directory for dumped exchange files |
 
 ---
@@ -462,7 +409,8 @@ The service includes a built-in static Web Console served at `http://localhost:8
 
 - **Dashboard**: Real-time view of service health, per-model request stats, success rates, and rate-limit cooldown status.
 - **Accounts**: Import Cookie credentials (single text or bundle files), auto-probe multiple accounts, organize groups and one-click presets, switch the active account, or reset rate limits.
-- **Settings**: Online editor for `config.yaml` with instant hot-reloading, manual WAA signer server switching, API key management, and dynamic log/dump settings.
+- **Call Logs (`/logs`)**: Browse recent API call records with status, TTFT/duration, and 429 cooldown details, filterable by status, model, account, or keyword.
+- **Settings**: Online editor for `config.yaml` with instant hot-reloading, local WAA IPC signer status, API key management, and dynamic log/dump settings.
 - **Access Control**: Enable authentication by setting `AISTUDIO_WEB_PASSWORD`.
 
 ---
@@ -486,10 +434,11 @@ Python quality checks and tests:
 # Run code style & lint check
 uv run ruff check .
 # Run static type checking
-bun x pyright src tests
-
-# Run test suite
+uv tool run pyright src tests
+# Run Python test suite
 uv run pytest
+# Run Go WAA signer unit tests
+bash waa-signer/build.sh --test
 ```
 
 ---
@@ -498,7 +447,7 @@ uv run pytest
 
 During reverse engineering, attestation protocol analysis, and gateway implementation, this project referenced and built upon the following open-source projects and community works:
 
-- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Provided the embedded SpiderMonkey 152 runtime and Firefox 152 DOM / WebIDL host environment implementation, along with the uTLS transport stack design. The standalone `waa-signer` module is extracted and adapted from its core logic.
+- **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)**: Provided the embedded SpiderMonkey 159 runtime and Firefox 159 DOM / WebIDL host environment implementation, along with the uTLS transport stack design. The standalone `waa-signer` module is extracted and adapted from its core logic.
 - **[Lianues/aistudio-pg-bridge](https://github.com/Lianues/aistudio-pg-bridge)**: Pioneered the lightweight browserless WAA proof signing service concept and established the `/v1/proof/mint` API interface specification.
 - **[spinsnow](https://waa.spinsnow.fun)**: Provided a public, stable Node.js VM WAA attestation relay service.
 - **[Camoufox](https://github.com/daijro/camoufox)** & **[go-browserforge](https://github.com/brainplusplus/go-browserforge)**: Provided real-world browser fingerprint datasets and anti-fingerprinting generation algorithms.

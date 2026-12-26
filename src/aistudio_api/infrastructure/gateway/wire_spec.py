@@ -22,7 +22,9 @@ class TopLevelIndex(IntEnum):
     EVERGREEN_MODEL_URI = 7
     REQUEST_FLAG = 10
     SESSION_TOKEN = 11
+    TOOL_CONFIG = 13
     REQUEST_CONTEXT = 13
+    CONTINUATION_TOKEN = 16
 
 
 class PartIndex(IntEnum):
@@ -34,6 +36,7 @@ class PartIndex(IntEnum):
     FUNCTION_CALL = 3
     FUNCTION_RESPONSE = 4
     FILE_DATA = 5
+    EXTERNAL_MEDIA = 6
     EXECUTABLE_CODE = 8
     CODE_RESULT = 9
     THOUGHT_FLAG = 10
@@ -41,6 +44,8 @@ class PartIndex(IntEnum):
     FUNCTION_RESPONSE_ALT = 11
     THOUGHT_ALT_FLAG = 12
     THOUGHT_SIGNATURE = 14
+    VIDEO_METADATA = 15
+    VIDEO_MODE = 39
 
 
 class GenerationConfigIndex(IntEnum):
@@ -65,7 +70,7 @@ class GenerationConfigIndex(IntEnum):
     SEED = 18
     VIDEO_CONFIG = 24
     OUTPUT_RESOLUTION = 26
-    ARGON_CAPABILITY_FLAG = 45
+    LONG_OUTPUT_CAPABILITY_FLAG = 45
 
 
 class SchemaIndex(IntEnum):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, StrictInt, field_validator
 
 
 class GeminiInlineData(BaseModel):
@@ -55,6 +55,9 @@ class GeminiVideoMetadata(BaseModel):
         default=None, validation_alias=AliasChoices("endOffset", "end_offset")
     )
     fps: float | None = None
+    videoMode: str | int | None = Field(
+        default=None, validation_alias=AliasChoices("videoMode", "video_mode")
+    )
 
 
 class GeminiSpeechMetadata(BaseModel):
@@ -124,6 +127,12 @@ class GeminiTool(BaseModel):
     )
     urlContext: dict[str, object] | None = Field(
         default=None, validation_alias=AliasChoices("urlContext", "url_context")
+    )
+    computerUse: dict[str, object] | None = Field(
+        default=None, validation_alias=AliasChoices("computerUse", "computer_use")
+    )
+    mcpServers: list[dict[str, object]] | None = Field(
+        default=None, validation_alias=AliasChoices("mcpServers", "mcp_servers")
     )
     functionDeclarations: list[dict[str, object]] | None = Field(
         default=None,
@@ -206,8 +215,9 @@ class GeminiGenerationConfig(BaseModel):
     topK: int | None = Field(
         default=None, validation_alias=AliasChoices("topK", "top_k")
     )
-    maxOutputTokens: int | None = Field(
+    maxOutputTokens: StrictInt | None = Field(
         default=None,
+        ge=1,
         validation_alias=AliasChoices("maxOutputTokens", "max_output_tokens"),
     )
     responseModalities: list[str] | None = Field(
@@ -283,6 +293,10 @@ class GeminiGenerateContentRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("reasoningEffort", "reasoning_effort"),
     )
+    cachedContent: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("cachedContent", "cached_content"),
+    )
 
 
 class GeminiCountTokensRequest(BaseModel):
@@ -298,6 +312,10 @@ class GeminiCountTokensRequest(BaseModel):
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
     )
     tools: list[GeminiTool] | None = None
+    cachedContent: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("cachedContent", "cached_content"),
+    )
 
 
 class GeminiDecisionQuestion(BaseModel):

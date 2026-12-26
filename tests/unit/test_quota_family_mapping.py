@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from aistudio_api.application.account_rotator import AccountStats
+from aistudio_api.application.rotator_stats import AccountStats
 from aistudio_api.infrastructure.gateway.model_discovery import ModelDiscoveryService
 
 
@@ -73,3 +73,17 @@ def test_reassigned_member_does_not_link_unrelated_family_cooldowns(
     assert not stats.is_available("model-a")
     assert stats.is_available("model-b")
     assert stats.is_available("model-c")
+
+
+def test_record_success_on_sibling_clears_shared_family_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install([_family("shared", "model-a", "model-b")], monkeypatch)
+    stats = AccountStats(account_id="acc_quota")
+    stats.record_rate_limited(model="model-a")
+    assert not stats.is_available("model-a")
+    assert not stats.is_available("model-b")
+
+    stats.record_success(model="model-b")
+    assert stats.is_available("model-a")
+    assert stats.is_available("model-b")

@@ -5,8 +5,9 @@ export interface MatchRules {
 }
 
 export interface ThinkingConfig {
-  level?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH'
+  level?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH'
   mode?: number
+  budget?: number | null
 }
 
 export interface GenerationConfigDefaults {
@@ -116,8 +117,30 @@ export interface SystemConfigDefaults {
   rotator?: RotatorConfig
 }
 
+export interface LoggingConfig {
+  level?: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | string
+  dump_requests?: boolean
+  dump_to_file?: boolean
+  dump_dir?: string
+}
+
+export interface AccountPresetConfigItem {
+  id: string
+  name: string
+  description?: string
+  action?: 'snapshot' | 'enable_all' | 'disable_all' | 'filter_tier' | 'filter_group' | string
+  account_ids?: string[]
+  target_tiers?: string[]
+  target_groups?: string[]
+  is_system?: boolean
+  created_at?: string
+  updated_at?: string
+}
+
 export interface ParsedConfigYaml {
   api_keys?: (ApiKeyConfigItem | string)[]
+  logging?: LoggingConfig
+  account_presets?: AccountPresetConfigItem[]
   model_defaults?: ModelDefaultsConfig
   tier_quotas?: TierQuotasConfig
   paid_model_rules?: PaidModelRulesConfig

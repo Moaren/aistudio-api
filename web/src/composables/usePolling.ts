@@ -24,6 +24,7 @@ interface ActiveTask {
   maxBackoffMs: number
   timer?: number
   paused: boolean
+  disposed: boolean
   running: boolean
   failureCount: number
 }
@@ -44,8 +45,9 @@ function setupGlobalVisibilityListener() {
       for (const task of activeTasks.values()) {
         if (!task.paused) {
           task.failureCount = 0
-          void runTask(task)
-          scheduleNext(task)
+          void runTask(task).then(() => {
+            scheduleNext(task)
+          })
         }
       }
     }
@@ -53,7 +55,7 @@ function setupGlobalVisibilityListener() {
 }
 
 async function runTask(task: ActiveTask) {
-  if (task.running || (typeof document !== 'undefined' && document.hidden)) return
+  if (task.running || task.disposed || (typeof document !== 'undefined' && document.hidden)) return
   task.running = true
   try {
     await task.fn()
@@ -67,11 +69,11 @@ async function runTask(task: ActiveTask) {
 }
 
 function scheduleNext(task: ActiveTask) {
-  if (task.timer || task.paused || (typeof document !== 'undefined' && document.hidden)) return
+  if (task.timer || task.paused || task.disposed || (typeof document !== 'undefined' && document.hidden)) return
 
   let delay = task.intervalMs
-  if (task.failureCount > 1) {
-    delay = Math.min(task.intervalMs * Math.pow(1.5, task.failureCount - 1), task.maxBackoffMs)
+  if (task.failureCount >= 1) {
+    delay = Math.min(task.intervalMs * Math.pow(1.5, task.failureCount), task.maxBackoffMs)
   }
 
   task.timer = window.setTimeout(() => {
@@ -111,8 +113,15 @@ export function usePolling(
     intervalMs,
     maxBackoffMs,
     paused: false,
+    disposed: false,
     running: false,
     failureCount: 0,
+  }
+  const existingTask = activeTasks.get(taskId)
+  if (existingTask) {
+    existingTask.disposed = true
+    existingTask.paused = true
+    stopTaskTimer(existingTask)
   }
   activeTasks.set(taskId, task)
 
@@ -144,8 +153,12 @@ export function usePolling(
   }
 
   onUnmounted(() => {
+    task.disposed = true
+    task.paused = true
     stopTaskTimer(task)
-    activeTasks.delete(taskId)
+    if (activeTasks.get(taskId) === task) {
+      activeTasks.delete(taskId)
+    }
   })
 
   return handle

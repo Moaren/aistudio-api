@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.domain.errors import (
+    RequestError,
     SessionExpiredError,
     TransportError,
     classify_error,
@@ -15,6 +16,10 @@ from aistudio_api.domain.errors import (
     is_login_redirect_payload,
 )
 from aistudio_api.domain.models import ModelOutput
+from aistudio_api.infrastructure.gateway.auxiliary_parser import (
+    parse_count_tokens_response,
+    parse_decision_response,
+)
 from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
@@ -33,8 +38,7 @@ from aistudio_api.infrastructure.gateway.wire_codec import (
     extract_decision_digest_contents,
 )
 from aistudio_api.infrastructure.gateway.wire_parser import (
-    parse_count_tokens_response,
-    parse_decision_response,
+    is_upstream_policy_block_text,
     parse_text_output,
 )
 from aistudio_api.infrastructure.gateway.wire_types import AistudioContent
@@ -51,6 +55,8 @@ class PreparedRequest:
     model: str = ""
     snapshot: str = ""
     ctx: SessionContext | None = None
+    max_tokens: int | None = None
+    function_name_map: dict[str, str] | None = None
 
 
 class AIStudioClient:
@@ -144,6 +150,7 @@ class AIStudioClient:
             model=model,
             snapshot=snapshot,
             ctx=active_ctx,
+            max_tokens=max_tokens,
         )
         logger.debug(
             "请求签名完成: model=%s, proof_len=%d, body_len=%d",
@@ -230,40 +237,71 @@ class AIStudioClient:
                 generation_config_overrides=generation_config_overrides,
                 force_recreate_signer=force_recreate_signer,
             )
-        status, raw = await self._session.send_request(
-            body=effective_prep.body,
-            url=effective_prep.url,
-            headers=effective_prep.headers,
-            ctx=effective_prep.ctx,
+        from aistudio_api.infrastructure.gateway.builtin_tools import (
+            supports_long_output_capability,
         )
-        raw_text = raw.decode("utf-8", errors="replace")
-        if status != 200:
-            raise classify_error(status, raw_text)
-        if not raw_text.strip():
-            raise TransportError("empty 200 body (connection truncated)")
-        if is_login_redirect_payload(raw_text):
-            raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
-        if is_html_payload(raw_text):
-            raise TransportError("upstream returned HTML error page on HTTP 200")
-        output = parse_text_output(raw_text)
-        output.model = model
-        return output
+        from aistudio_api.infrastructure.gateway.continuation import (
+            MAX_CONTINUATION_ROUNDS,
+            build_continuation_body,
+            merge_candidate_output,
+            should_continue_output,
+        )
+
+        supports_continuation = supports_long_output_capability(model)
+        total_output_limit = effective_prep.max_tokens or 1048576
+        current_body = effective_prep.body
+        merged_output: ModelOutput | None = None
+
+        for continuation_round in range(MAX_CONTINUATION_ROUNDS + 1):
+            status, raw = await self._session.send_request(
+                body=current_body,
+                url=effective_prep.url,
+                headers=effective_prep.headers,
+                ctx=effective_prep.ctx,
+            )
+            raw_text = raw.decode("utf-8", errors="replace")
+            if status != 200:
+                raise classify_error(status, raw_text)
+            if not raw_text.strip():
+                raise TransportError("empty 200 body (connection truncated)")
+            if is_login_redirect_payload(raw_text):
+                raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
+            if is_html_payload(raw_text):
+                raise TransportError("upstream returned HTML error page on HTTP 200")
+            output = parse_text_output(raw_text)
+            if is_upstream_policy_block_text(output.text):
+                raise RequestError(400, "Upstream prompt blocked by Google policy")
+            merged_output = merge_candidate_output(merged_output, output)
+
+            cand = output.candidates[0] if output.candidates else None
+            cont_token = output.continuation_token or (
+                cand.continuation_token if cand else ""
+            )
+            raw_fr = cand.finish_reason if cand else None
+            if should_continue_output(
+                supports_continuation=supports_continuation,
+                continuation_round=continuation_round,
+                continuation_token=cont_token,
+                raw_finish_reason=raw_fr,
+                final_finish_reason=raw_fr,
+                total_output_limit=total_output_limit,
+                require_token_on_continuing=False,
+            ):
+                current_body = build_continuation_body(
+                    effective_prep.body,
+                    cont_token,
+                    continuation_round + 1,
+                    total_output_limit,
+                )
+                continue
+            break
+
+        assert merged_output is not None
+        merged_output.model = model
+        return merged_output
 
     def _build_upstream_headers(self, ctx: SessionContext) -> dict[str, str]:
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_active_waa_server,
-        )
-
-        active_waa = get_active_waa_server()
         headers = dict(DEFAULT_UPSTREAM_HEADERS)
-        if active_waa.get("user_agent"):
-            merge_header_case_insensitive(
-                headers, "User-Agent", str(active_waa["user_agent"])
-            )
-        server_hdrs = active_waa.get("headers")
-        if isinstance(server_hdrs, dict):
-            for k, v in server_hdrs.items():
-                merge_header_case_insensitive(headers, str(k), str(v))
         dyn_headers: object = None
         get_ctx_headers = getattr(self._session, "get_signer_headers", None)
         if callable(get_ctx_headers):
@@ -364,14 +402,32 @@ class AIStudioClient:
         *,
         model: str = DEFAULT_TEXT_MODEL,
         contents: list[AistudioContent],
+        system_instruction: AistudioContent | None = None,
+        tools: list[list] | None = None,
+        generation_config: object | None = None,
         ctx: SessionContext | None = None,
     ) -> dict[str, object]:
+        from aistudio_api.infrastructure.gateway.wire_types import (
+            AistudioGenerationConfig,
+        )
+
         active_ctx = (
             ctx
             if isinstance(ctx, SessionContext)
             else await self._session.ensure_ready()
         )
-        body = encode_count_tokens_body(model=model, contents=contents)
+        gc = (
+            generation_config
+            if isinstance(generation_config, AistudioGenerationConfig)
+            else None
+        )
+        body, has_system = encode_count_tokens_body(
+            model=model,
+            contents=contents,
+            system_instruction=system_instruction,
+            tools=tools,
+            generation_config=gc,
+        )
         headers = self._build_upstream_headers(active_ctx)
         status, raw = await self._session.send_request(
             body=body,
@@ -388,7 +444,7 @@ class AIStudioClient:
             raise SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
         if is_html_payload(raw_text):
             raise TransportError("upstream returned HTML error page on HTTP 200")
-        return parse_count_tokens_response(raw_text)
+        return parse_count_tokens_response(raw_text, has_system_instruction=has_system)
 
 
 __all__ = ["AIStudioClient", "PreparedRequest"]
